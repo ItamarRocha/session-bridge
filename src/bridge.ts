@@ -1,3 +1,4 @@
+import { HOST_SPECS } from './hosts.js';
 import type { Host, InboxNotification, Message, Peer, SendInput, StoreContract } from './types.js';
 import { deliverCodex } from './transport.js';
 
@@ -13,12 +14,14 @@ export class Bridge {
       if (!input.ticket || input.sessionId) throw new Error('Claude requires the private ticket printed by its bridge monitor.');
       peer = this.store.attach(input.ticket);
       if (peer.host !== 'claude') throw new Error('Ticket does not belong to a Claude monitor.');
-    } else {
+    } else if (this.host === 'codex') {
       if (!input.sessionId || input.ticket) throw new Error('Codex requires the exact native session UUID (CODEX_THREAD_ID in its shell).');
       const created = this.store.createPeer({
         host: 'codex', label: input.label ?? 'Codex', nativeSessionId: input.sessionId,
       });
       peer = this.store.attach(created.ticket);
+    } else {
+      throw new Error('AGY uses the six-method session interface (connect/message-send/messages-read), not legacy bridge_attach.');
     }
     this.selfId = peer.id;
     return peer;
@@ -107,7 +110,7 @@ export class Bridge {
   async dispatchNotification(notification: InboxNotification | null): Promise<void> {
     if (!notification) return;
     const peer = this.store.peer(notification.to);
-    if (peer.host !== 'codex' || !this.store.beginNotificationDelivery(notification.id)) return;
+    if (HOST_SPECS[peer.host].receiverTransport !== 'native_queue' || !this.store.beginNotificationDelivery(notification.id)) return;
     try {
       const result = await deliverCodex(peer, notification, { command: this.codexCommand, home: this.store.home });
       this.store.finishNotificationDelivery(notification.id, result);

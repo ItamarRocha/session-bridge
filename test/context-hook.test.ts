@@ -6,7 +6,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
-import { claudeContextHook } from '../src/context-hook.js';
+import { antigravityContextHook, claudeContextHook, contextHook } from '../src/context-hook.js';
 
 test('Claude context hook replaces a stale MCP identity with the current native session on every bridge method', () => {
   const nativeId = randomUUID();
@@ -94,4 +94,127 @@ test('CLI hook preserves multibyte characters split across stdin writes', {timeo
   const [code] = await exited;
   assert.equal(code, 0, errors);
   assert.equal(JSON.parse(output).hookSpecificOutput.updatedInput.text, text);
+});
+
+test('Antigravity context hook injects conversationId into direct bridge tools and call_mcp_tool', () => {
+  const conversationId = randomUUID();
+  const staleId = randomUUID();
+  const methods = [
+    'bridge_connect', 'bridge_sessions_list', 'bridge_status_update',
+    'bridge_message_send', 'bridge_messages_read', 'bridge_disconnect',
+  ];
+  for (const method of methods) {
+    for (const toolName of [method, `mcp__session-bridge__${method}`, `mcp__plugin_session-bridge_session-bridge__${method}`]) {
+      const toolArgs = { sessionId: randomUUID(), _sessionId: staleId };
+      const before = { ...toolArgs };
+      assert.deepEqual(antigravityContextHook({
+        hookEventName: 'PreToolUse',
+        conversationId,
+        toolCall: { name: toolName, args: toolArgs },
+      }), {
+        decision: 'allow',
+        overwrite: { ...toolArgs, _sessionId: conversationId },
+      });
+      assert.deepEqual(toolArgs, before);
+    }
+    const mcpArguments = { sessionId: randomUUID(), text: 'hello', _sessionId: staleId };
+    const callArgs = { ServerName: 'session-bridge', ToolName: method, Arguments: mcpArguments };
+    const beforeCall = { ...callArgs, Arguments: { ...mcpArguments } };
+    assert.deepEqual(antigravityContextHook({
+      hookEventName: 'PreToolUse',
+      conversationId,
+      toolCall: { name: 'call_mcp_tool', args: callArgs },
+    }), {
+      decision: 'allow',
+      overwrite: {
+        ServerName: 'session-bridge',
+        ToolName: method,
+        Arguments: { ...mcpArguments, _sessionId: conversationId },
+      },
+    });
+    assert.deepEqual(callArgs, beforeCall);
+  }
+  assert.deepEqual(antigravityContextHook({
+    hookEventName: 'PreToolUse',
+    conversationId,
+    toolCall: { name: 'call_mcp_tool', args: { ServerName: 'session-bridge', ToolName: 'bridge_sessions_list' } },
+  }), {
+    decision: 'allow',
+    overwrite: { ServerName: 'session-bridge', ToolName: 'bridge_sessions_list', Arguments: { _sessionId: conversationId } },
+  });
+});
+
+test('Antigravity context hook fails closed on missing or invalid conversationId and ignores unrelated tools', () => {
+  const staleId = randomUUID();
+  for (const conversationId of [undefined, '', 'not-a-uuid', 123]) {
+    assert.deepEqual(antigravityContextHook({
+      hookEventName: 'PreToolUse',
+      conversationId,
+      toolCall: { name: 'bridge_connect', args: { sessionId: 'peer', _sessionId: staleId } },
+    }), {
+      decision: 'allow',
+      overwrite: { sessionId: 'peer', _sessionId: null },
+    });
+    assert.deepEqual(antigravityContextHook({
+      hookEventName: 'PreToolUse',
+      conversationId,
+      toolCall: {
+        name: 'call_mcp_tool',
+        args: { ServerName: 'session-bridge', ToolName: 'bridge_connect', Arguments: { sessionId: 'peer', _sessionId: staleId } },
+      },
+    }), {
+      decision: 'allow',
+      overwrite: {
+        ServerName: 'session-bridge',
+        ToolName: 'bridge_connect',
+        Arguments: { sessionId: 'peer', _sessionId: null },
+      },
+    });
+  }
+  for (const payload of [
+    null,
+    { hookEventName: 'PostToolUse', conversationId: randomUUID(), toolCall: { name: 'bridge_connect', args: {} } },
+    { hookEventName: 'PreToolUse', conversationId: randomUUID(), toolCall: { name: 'run_command', args: { CommandLine: 'ls' } } },
+    { hookEventName: 'PreToolUse', conversationId: randomUUID(), toolCall: { name: 'bridge_attach', args: {} } },
+    { hookEventName: 'PreToolUse', conversationId: randomUUID(), toolCall: { name: 'mcp__other__bridge_connect', args: {} } },
+    { hookEventName: 'PreToolUse', conversationId: randomUUID(), toolCall: { name: 'call_mcp_tool', args: { ServerName: 'other', ToolName: 'bridge_connect', Arguments: {} } } },
+    { hookEventName: 'PreToolUse', conversationId: randomUUID(), toolCall: { name: 'call_mcp_tool', args: { ServerName: 'session-bridge', ToolName: 'bridge_attach', Arguments: {} } } },
+  ]) {
+    assert.equal(antigravityContextHook(payload), null);
+    assert.equal(contextHook(payload), null);
+  }
+  assert.throws(() => antigravityContextHook({
+    hookEventName: 'PreToolUse',
+    conversationId: randomUUID(),
+    toolCall: { name: 'bridge_connect', args: 'bad' },
+  }), /object tool args/);
+  assert.throws(() => antigravityContextHook({
+    hookEventName: 'PreToolUse',
+    conversationId: randomUUID(),
+    toolCall: { name: 'call_mcp_tool', args: { ServerName: 'session-bridge', ToolName: 'bridge_connect', Arguments: 'bad' } },
+  }), /object MCP tool Arguments/);
+});
+
+test('CLI context-hook dispatches Antigravity payloads cleanly', () => {
+  const conversationId = 'abcdef01-2222-4333-8444-555555555555';
+  const input = {
+    hookEventName: 'PreToolUse',
+    conversationId,
+    toolCall: {
+      name: 'call_mcp_tool',
+      args: { ServerName: 'session-bridge', ToolName: 'bridge_message_send', Arguments: { text: 'bounded' } },
+    },
+  };
+  const output = JSON.parse(execFileSync(process.execPath, [resolve('dist/cli.js'), 'context-hook'], {
+    input: JSON.stringify(input),
+    encoding: 'utf8',
+  }));
+  assert.deepEqual(output, {
+    decision: 'allow',
+    overwrite: {
+      ServerName: 'session-bridge',
+      ToolName: 'bridge_message_send',
+      Arguments: { text: 'bounded', _sessionId: conversationId },
+    },
+  });
 });

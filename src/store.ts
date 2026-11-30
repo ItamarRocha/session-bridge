@@ -4,12 +4,13 @@ import {
 } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { HOST_SPECS, HOSTS, isHost, isInboxHost } from './hosts.js';
 import type {
-  Claim, ConnectedPeer, DeliveryResult, Host, InboxNotification, Message, NotificationRead, Pairing, Peer, ReceiverStatus, SendInput, StoreContract,
+  Claim, ConnectedPeer, DeliveryResult, Host, InboxHost, InboxNotification, Message, NotificationRead, Pairing, Peer, ReceiverStatus, SendInput, StoreContract,
 } from './types.js';
 
 type Row = Record<string, unknown>;
-const SCHEMA_VERSION = 4;
+const SCHEMA_VERSION = 5;
 const MAX_BODY_BYTES = 32 * 1024;
 const RECEIVER_LEASE_MS = 5_000;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -116,76 +117,118 @@ export class Store implements StoreContract {
     this.db = new DatabaseSync(file);
     try {
       this.db.exec('PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL;');
-      this.transaction(() => {
-        const version = Number(this.db.prepare('PRAGMA user_version').get()!.user_version);
-        if (version < 0 || version > SCHEMA_VERSION) throw new Error(`Unsupported store schema version: ${version}`);
-        if (version === 0) {
-          this.db.exec(`
-            CREATE TABLE peers (
-              id TEXT PRIMARY KEY, host TEXT NOT NULL CHECK (host IN ('codex','claude')),
-              label TEXT NOT NULL, native_session_id TEXT, endpoint TEXT,
-              created_at INTEGER NOT NULL, closed_at INTEGER,
-              ticket_hash TEXT UNIQUE, attached_at INTEGER
-            );
-            CREATE TABLE pairings (
-              id TEXT PRIMARY KEY, a TEXT NOT NULL REFERENCES peers(id), b TEXT NOT NULL REFERENCES peers(id),
-              created_at INTEGER NOT NULL, closed_at INTEGER, CHECK (a < b)
-            );
-            CREATE UNIQUE INDEX active_pair ON pairings(a,b) WHERE closed_at IS NULL;
-            CREATE TABLE messages (
-              id TEXT PRIMARY KEY, pairing_id TEXT NOT NULL REFERENCES pairings(id),
-              from_peer TEXT NOT NULL REFERENCES peers(id), to_peer TEXT NOT NULL REFERENCES peers(id),
-              kind TEXT NOT NULL CHECK (kind IN ('request','reply','notice')), body TEXT NOT NULL,
-              reply_to TEXT UNIQUE REFERENCES messages(id), created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL,
-              delivery TEXT NOT NULL DEFAULT 'stored' CHECK (delivery IN ('stored','dispatching','submitted','unknown')),
-              delivery_detail TEXT, acknowledged_at INTEGER, claim_id TEXT, claim_expires_at INTEGER,
-              answered_by TEXT REFERENCES messages(id), cancelled_at INTEGER,
-              idempotency_key TEXT, input_hash TEXT,
-              UNIQUE(from_peer,idempotency_key), CHECK (from_peer <> to_peer)
-            );
-            CREATE INDEX inbox ON messages(to_peer,acknowledged_at,created_at);
-          `);
+      const initialVersion = Number(this.db.prepare('PRAGMA user_version').get()!.user_version);
+      if (initialVersion < 0 || initialVersion > SCHEMA_VERSION) throw new Error(`Unsupported store schema version: ${initialVersion}`);
+      // PRAGMA foreign_keys is ignored inside a transaction; disable before BEGIN IMMEDIATE for the peers rebuild.
+      const disableForeignKeys = initialVersion > 0 && initialVersion < 5;
+      if (disableForeignKeys) this.db.exec('PRAGMA foreign_keys=OFF;');
+      try {
+        if (initialVersion !== SCHEMA_VERSION) {
+          this.transaction(() => {
+            const version = Number(this.db.prepare('PRAGMA user_version').get()!.user_version);
+            if (version < 0 || version > SCHEMA_VERSION) throw new Error(`Unsupported store schema version: ${version}`);
+            if (version === SCHEMA_VERSION) return;
+            if (version === 0) {
+              this.db.exec(`
+                CREATE TABLE peers (
+                  id TEXT PRIMARY KEY, host TEXT NOT NULL CHECK (host IN ('codex','claude','agy')),
+                  label TEXT NOT NULL, native_session_id TEXT, endpoint TEXT,
+                  created_at INTEGER NOT NULL, closed_at INTEGER,
+                  ticket_hash TEXT UNIQUE, attached_at INTEGER
+                );
+                CREATE TABLE pairings (
+                  id TEXT PRIMARY KEY, a TEXT NOT NULL REFERENCES peers(id), b TEXT NOT NULL REFERENCES peers(id),
+                  created_at INTEGER NOT NULL, closed_at INTEGER, CHECK (a < b)
+                );
+                CREATE UNIQUE INDEX active_pair ON pairings(a,b) WHERE closed_at IS NULL;
+                CREATE TABLE messages (
+                  id TEXT PRIMARY KEY, pairing_id TEXT NOT NULL REFERENCES pairings(id),
+                  from_peer TEXT NOT NULL REFERENCES peers(id), to_peer TEXT NOT NULL REFERENCES peers(id),
+                  kind TEXT NOT NULL CHECK (kind IN ('request','reply','notice')), body TEXT NOT NULL,
+                  reply_to TEXT UNIQUE REFERENCES messages(id), created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL,
+                  delivery TEXT NOT NULL DEFAULT 'stored' CHECK (delivery IN ('stored','dispatching','submitted','unknown')),
+                  delivery_detail TEXT, acknowledged_at INTEGER, claim_id TEXT, claim_expires_at INTEGER,
+                  answered_by TEXT REFERENCES messages(id), cancelled_at INTEGER,
+                  idempotency_key TEXT, input_hash TEXT,
+                  UNIQUE(from_peer,idempotency_key), CHECK (from_peer <> to_peer)
+                );
+                CREATE INDEX inbox ON messages(to_peer,acknowledged_at,created_at);
+              `);
+            }
+            if (version < 2) {
+              this.db.exec(`
+                ALTER TABLE peers ADD COLUMN status_text TEXT;
+                ALTER TABLE peers ADD COLUMN status_updated_at INTEGER;
+              `);
+            }
+            if (version < 3) {
+              this.db.exec(`
+                ALTER TABLE peers ADD COLUMN receiver_owner TEXT;
+                ALTER TABLE peers ADD COLUMN receiver_checked_at INTEGER;
+                ALTER TABLE peers ADD COLUMN receiver_expires_at INTEGER;
+                ALTER TABLE messages ADD COLUMN notified_at INTEGER;
+                ALTER TABLE messages ADD COLUMN notified_by TEXT;
+              `);
+            }
+            if (version < 4) {
+              this.db.exec(`
+                CREATE TABLE IF NOT EXISTS inbox_notifications (
+                  id TEXT PRIMARY KEY, recipient_key TEXT NOT NULL, to_peer TEXT NOT NULL REFERENCES peers(id),
+                  state TEXT NOT NULL CHECK (state IN ('pending','submitting','submitted','unknown')),
+                  created_at INTEGER NOT NULL, consumed_at INTEGER, delivery_detail TEXT, native_queue_id TEXT,
+                  dispatch_owner TEXT, successor_id TEXT REFERENCES inbox_notifications(id)
+                );
+                CREATE UNIQUE INDEX IF NOT EXISTS outstanding_notification ON inbox_notifications(recipient_key)
+                  WHERE consumed_at IS NULL;
+                CREATE TABLE IF NOT EXISTS notification_receipts (
+                  notification_id TEXT NOT NULL REFERENCES inbox_notifications(id),
+                  message_id TEXT NOT NULL REFERENCES messages(id), ordinal INTEGER NOT NULL,
+                  PRIMARY KEY(notification_id,message_id), UNIQUE(notification_id,ordinal)
+                );
+              `);
+            }
+            if (version > 0 && version < 5) {
+              this.db.exec(`
+                CREATE TABLE peers_new (
+                  id TEXT PRIMARY KEY, host TEXT NOT NULL CHECK (host IN ('codex','claude','agy')),
+                  label TEXT NOT NULL, native_session_id TEXT, endpoint TEXT,
+                  created_at INTEGER NOT NULL, closed_at INTEGER,
+                  ticket_hash TEXT UNIQUE, attached_at INTEGER,
+                  status_text TEXT, status_updated_at INTEGER,
+                  receiver_owner TEXT, receiver_checked_at INTEGER, receiver_expires_at INTEGER
+                );
+                INSERT INTO peers_new(
+                  id, host, label, native_session_id, endpoint, created_at, closed_at,
+                  ticket_hash, attached_at, status_text, status_updated_at,
+                  receiver_owner, receiver_checked_at, receiver_expires_at
+                )
+                SELECT
+                  id, host, label, native_session_id, endpoint, created_at, closed_at,
+                  ticket_hash, attached_at, status_text, status_updated_at,
+                  receiver_owner, receiver_checked_at, receiver_expires_at
+                FROM peers;
+                DROP TABLE peers;
+                ALTER TABLE peers_new RENAME TO peers;
+              `);
+            }
+            this.db.exec(`
+              CREATE INDEX IF NOT EXISTS peer_native_identity ON peers(native_session_id COLLATE NOCASE,host) WHERE closed_at IS NULL;
+              CREATE INDEX IF NOT EXISTS peer_identity_history ON peers(host,native_session_id COLLATE NOCASE);
+              CREATE INDEX IF NOT EXISTS message_history_from ON messages(from_peer,created_at DESC,id DESC);
+              CREATE INDEX IF NOT EXISTS message_history_to ON messages(to_peer,created_at DESC,id DESC);
+            `);
+            if (version > 0 && version < 5) {
+              const violations = this.db.prepare('PRAGMA foreign_key_check').all();
+              if (violations.length > 0) {
+                throw new Error(`Store schema migration failed foreign key check (${violations.length} violations).`);
+              }
+            }
+            this.db.exec(`PRAGMA user_version=${SCHEMA_VERSION};`);
+          });
         }
-        if (version < 2) {
-          this.db.exec(`
-            ALTER TABLE peers ADD COLUMN status_text TEXT;
-            ALTER TABLE peers ADD COLUMN status_updated_at INTEGER;
-          `);
-        }
-        if (version < 3) {
-          this.db.exec(`
-            ALTER TABLE peers ADD COLUMN receiver_owner TEXT;
-            ALTER TABLE peers ADD COLUMN receiver_checked_at INTEGER;
-            ALTER TABLE peers ADD COLUMN receiver_expires_at INTEGER;
-            ALTER TABLE messages ADD COLUMN notified_at INTEGER;
-            ALTER TABLE messages ADD COLUMN notified_by TEXT;
-          `);
-        }
-        if (version < 4) {
-          this.db.exec(`
-            CREATE TABLE IF NOT EXISTS inbox_notifications (
-              id TEXT PRIMARY KEY, recipient_key TEXT NOT NULL, to_peer TEXT NOT NULL REFERENCES peers(id),
-              state TEXT NOT NULL CHECK (state IN ('pending','submitting','submitted','unknown')),
-              created_at INTEGER NOT NULL, consumed_at INTEGER, delivery_detail TEXT, native_queue_id TEXT,
-              dispatch_owner TEXT, successor_id TEXT REFERENCES inbox_notifications(id)
-            );
-            CREATE UNIQUE INDEX IF NOT EXISTS outstanding_notification ON inbox_notifications(recipient_key)
-              WHERE consumed_at IS NULL;
-            CREATE TABLE IF NOT EXISTS notification_receipts (
-              notification_id TEXT NOT NULL REFERENCES inbox_notifications(id),
-              message_id TEXT NOT NULL REFERENCES messages(id), ordinal INTEGER NOT NULL,
-              PRIMARY KEY(notification_id,message_id), UNIQUE(notification_id,ordinal)
-            );
-          `);
-        }
-        this.db.exec(`
-          CREATE INDEX IF NOT EXISTS peer_native_identity ON peers(native_session_id COLLATE NOCASE,host) WHERE closed_at IS NULL;
-          CREATE INDEX IF NOT EXISTS peer_identity_history ON peers(host,native_session_id COLLATE NOCASE);
-          CREATE INDEX IF NOT EXISTS message_history_from ON messages(from_peer,created_at DESC,id DESC);
-          CREATE INDEX IF NOT EXISTS message_history_to ON messages(to_peer,created_at DESC,id DESC);
-          PRAGMA user_version=${SCHEMA_VERSION};
-        `);
-      });
+      } finally {
+        if (disableForeignKeys) this.db.exec('PRAGMA foreign_keys=ON;');
+      }
       for (const suffix of ['', '-wal', '-shm']) {
         if (existsSync(file + suffix)) privateFile(file + suffix);
       }
@@ -261,10 +304,10 @@ export class Store implements StoreContract {
   }
 
   createPeer(input: {host: Host; label: string; nativeSessionId?: string; endpoint?: string}): {peer: Peer; ticket: string} {
-    if (input.host !== 'codex' && input.host !== 'claude') throw new Error('Host must be codex or claude');
+    if (!isHost(input.host)) throw new Error(`Host must be one of: ${HOSTS.join(', ')}`);
     text(input.label, 'Label', 128);
-    if (input.host === 'codex' && (!input.nativeSessionId || !UUID.test(input.nativeSessionId))) {
-      throw new Error('Codex native session ID must be a UUID');
+    if (HOST_SPECS[input.host].envVar !== null && (!input.nativeSessionId || !UUID.test(input.nativeSessionId))) {
+      throw new Error(`${input.host} native session ID must be a UUID`);
     }
     if (input.nativeSessionId !== undefined && !UUID.test(input.nativeSessionId)) {
       throw new Error('Native session ID must be a UUID');
@@ -290,12 +333,13 @@ export class Store implements StoreContract {
     return { peer, ticket };
   }
 
-  ensureCodexPeer(input: {nativeSessionId: string; label?: string; attach?: boolean}): Peer {
-    const label = input.label ?? 'Codex';
+  ensureNativePeer(input: {host: Host; nativeSessionId: string; label?: string; attach?: boolean}): Peer {
+    if (!isHost(input.host)) throw new Error(`Host must be one of: ${HOSTS.join(', ')}`);
+    const label = input.label ?? HOST_SPECS[input.host].defaultLabel(process.cwd());
     text(label, 'Label', 128);
-    if (!UUID.test(input.nativeSessionId)) throw new Error('Codex native session ID must be a UUID');
+    if (!UUID.test(input.nativeSessionId)) throw new Error('Native session ID must be a UUID');
     return this.transaction(() => {
-      const previous = this.findNativePeer(input.nativeSessionId, 'codex');
+      const previous = this.findNativePeer(input.nativeSessionId, input.host);
       if (previous) {
         if (input.attach !== false && previous.attachedAt === null) {
           this.db.prepare('UPDATE peers SET attached_at=?,ticket_hash=NULL WHERE id=?').run(this.now(), previous.id);
@@ -303,7 +347,7 @@ export class Store implements StoreContract {
         }
         return previous;
       }
-      const historical = this.historicalPeer(input.nativeSessionId, 'codex');
+      const historical = this.historicalPeer(input.nativeSessionId, input.host);
       if (historical) {
         this.db.prepare('UPDATE peers SET closed_at=NULL,attached_at=?,ticket_hash=NULL WHERE id=?')
           .run(input.attach === false ? null : this.now(), historical.id);
@@ -312,14 +356,18 @@ export class Store implements StoreContract {
       const id = `sb_${randomUUID()}`;
       const now = this.now();
       this.db.prepare(`INSERT INTO peers(id,host,label,native_session_id,created_at,attached_at)
-        VALUES(?,'codex',?,?,?,?)`).run(id, label, input.nativeSessionId.toLowerCase(), now, input.attach === false ? null : now);
+        VALUES(?,?,?,?,?,?)`).run(id, input.host, label, input.nativeSessionId.toLowerCase(), now, input.attach === false ? null : now);
       return this.peer(id);
     });
   }
 
+  ensureCodexPeer(input: {nativeSessionId: string; label?: string; attach?: boolean}): Peer {
+    return this.ensureNativePeer({host: 'codex', ...input});
+  }
+
   findNativePeer(nativeSessionId: string, host?: Host): Peer | null {
     if (!UUID.test(nativeSessionId)) throw new Error('Native session ID must be a UUID');
-    if (host !== undefined && host !== 'codex' && host !== 'claude') throw new Error('Host must be codex or claude');
+    if (host !== undefined && !isHost(host)) throw new Error(`Host must be one of: ${HOSTS.join(', ')}`);
     const rows = host === undefined
       ? this.db.prepare('SELECT * FROM peers WHERE native_session_id=? COLLATE NOCASE AND closed_at IS NULL').all(nativeSessionId)
       : this.db.prepare('SELECT * FROM peers WHERE native_session_id=? COLLATE NOCASE AND host=? AND closed_at IS NULL').all(nativeSessionId, host);
@@ -327,12 +375,15 @@ export class Store implements StoreContract {
     return rows[0] ? peerRow(rows[0]) : null;
   }
 
-  acquireReceiver(input: {nativeSessionId?: string; label: string}): {peer: Peer; ownerToken: string; ticket?: string} {
+  acquireReceiver(input: {host?: InboxHost; nativeSessionId?: string; label: string}): {peer: Peer; ownerToken: string; ticket?: string} {
+    const host = input.host ?? 'claude';
+    if (!isInboxHost(host)) throw new Error('Receiver host must be claude or agy');
     text(input.label, 'Label', 128);
+    if (host === 'agy' && !input.nativeSessionId) throw new Error('AGY receiver requires a native session UUID');
     if (input.nativeSessionId !== undefined && !UUID.test(input.nativeSessionId)) throw new Error('Native session ID must be a UUID');
     return this.transaction(() => {
       let peer = input.nativeSessionId
-        ? this.findNativePeer(input.nativeSessionId, 'claude') ?? this.historicalPeer(input.nativeSessionId, 'claude')
+        ? this.findNativePeer(input.nativeSessionId, host) ?? this.historicalPeer(input.nativeSessionId, host)
         : null;
       const now = this.now();
       let ticket: string | undefined;
@@ -346,7 +397,7 @@ export class Store implements StoreContract {
         const id = `sb_${randomUUID()}`;
         if (!input.nativeSessionId) ticket = `sbt_${randomBytes(32).toString('base64url')}`;
         this.db.prepare(`INSERT INTO peers(id,host,label,native_session_id,created_at,attached_at,ticket_hash)
-          VALUES(?,'claude',?,?,?,?,?)`).run(id, input.label, input.nativeSessionId?.toLowerCase() ?? null, now,
+          VALUES(?,?,?,?,?,?,?)`).run(id, host, input.label, input.nativeSessionId?.toLowerCase() ?? null, now,
           input.nativeSessionId ? now : null, ticket ? hash(ticket) : null);
         peer = this.peer(id);
       }
@@ -456,7 +507,7 @@ export class Store implements StoreContract {
     const recipient = this.peer(String(row.to_peer));
     const peer = recipient.nativeSessionId && this.findNativePeer(recipient.nativeSessionId, recipient.host);
     if (!peer) return null;
-    if (peer.host === 'codex') return {owner: null, peer};
+    if (HOST_SPECS[peer.host].receiverTransport === 'native_queue') return {owner: null, peer};
     if (!ownerToken) return null;
     const owner = hash(ownerToken);
     const lease = this.db.prepare(`SELECT id FROM peers WHERE id=? AND receiver_owner=?

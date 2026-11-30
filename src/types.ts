@@ -1,4 +1,6 @@
-export type Host = 'codex' | 'claude';
+import type { Host, InboxHost } from './hosts.js';
+
+export { HOSTS, type Host, type InboxHost } from './hosts.js';
 export type MessageKind = 'request' | 'reply' | 'notice';
 export type DeliveryState = 'stored' | 'dispatching' | 'submitted' | 'unknown';
 
@@ -94,10 +96,11 @@ export interface NotificationRead {
 export interface StoreContract {
   readonly home: string;
   createPeer(input: {host: Host; label: string; nativeSessionId?: string; endpoint?: string}): {peer: Peer; ticket: string};
+  ensureNativePeer(input: {host: Host; nativeSessionId: string; label?: string; attach?: boolean}): Peer;
   ensureCodexPeer(input: {nativeSessionId: string; label?: string; attach?: boolean}): Peer;
   findNativePeer(nativeSessionId: string, host?: Host): Peer | null;
   sameSession(a: string, b: string): boolean;
-  acquireReceiver(input: {nativeSessionId?: string; label: string}): {peer: Peer; ownerToken: string; ticket?: string};
+  acquireReceiver(input: {host?: InboxHost; nativeSessionId?: string; label: string}): {peer: Peer; ownerToken: string; ticket?: string};
   renewReceiver(peerId: string, ownerToken: string): boolean;
   releaseReceiver(peerId: string, ownerToken: string): void;
   receiverStatus(peerId: string): ReceiverStatus;
