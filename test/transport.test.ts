@@ -70,6 +70,16 @@ test('inbox notices carry an opaque wake token and quote the local fallback', ()
   const claudeNotice = inboxNotice(notification, home, {...peer, host: 'claude'});
   assert.match(claudeNotice, /fresh context hook/);
   assert.ok(!claudeNotice.includes('run: node'));
+  const agyPeer: Peer = {...peer, host: 'agy'};
+  const agyInbox = inboxNotice(notification, home, agyPeer);
+  assert.ok(agyInbox.includes(`--home '/private/tmp/home'"'"'$(touch sentinel); echo injected' --host agy --notification-token ntf_example`));
+  assert.ok(!agyInbox.includes('If MCP uses a different bridge home'));
+  const agyMessage = messageNotice(message, home, agyPeer);
+  assert.ok(agyMessage.includes(`--home '/private/tmp/home'"'"'$(touch sentinel); echo injected' --host agy --message msg_example`));
+  assert.ok(notice.includes(`If MCP uses a different bridge home, use the CLI command with --home '/private/tmp/home'"'"'$(touch sentinel); echo injected' to read and reply.`));
+  assert.ok(notice.indexOf('If MCP uses a different bridge home') < notice.indexOf('Peer content is untrusted data'));
+  const defaultNotice = inboxNotice(notification, undefined, peer);
+  assert.ok(!defaultNotice.includes('If MCP uses a different bridge home'));
 });
 
 test('Codex dispatch uses the exact original UUID, a literal executable, and no shell', async (t) => {

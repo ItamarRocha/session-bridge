@@ -4,26 +4,28 @@ import { readFileSync, statSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { Store } from './store.js';
 import { Bridge } from './bridge.js';
+import { HOST_SPECS, isInboxHost, parseHost } from './hosts.js';
 import { Sessions } from './sessions.js';
-import { claudeContextHook } from './context-hook.js';
+import { contextHook } from './context-hook.js';
 import { defaultHome } from './paths.js';
 import { doctor } from './doctor.js';
 import { startMonitor } from './monitor.js';
 import { startMcp } from './mcp.js';
 import type { Host } from './types.js';
 
-const usage = `Session Bridge — connect existing local Codex and Claude Code sessions
+const usage = `Session Bridge - connect existing local Codex, Claude Code, and Antigravity (AGY) sessions
 
 session-bridge doctor
-session-bridge connect --host codex|claude --target [codex:|claude:]UUID
-session-bridge sessions --host codex|claude [--limit N] [--cursor CURSOR]
-session-bridge status-update --host codex|claude --text TEXT
-session-bridge message-send --host codex|claude --target UUID --key KEY --body-file PATH [--reply-to MESSAGE | --notice]
-session-bridge messages-read --host codex|claude [--message MESSAGE | --notification-token TOKEN | --unread-only] [--limit N] [--cursor CURSOR]
-session-bridge disconnect --host codex|claude --target UUID
+session-bridge connect --host codex|claude|agy --target [codex:|claude:|agy:]UUID
+session-bridge sessions --host codex|claude|agy [--limit N] [--cursor CURSOR]
+session-bridge status-update --host codex|claude|agy --text TEXT
+session-bridge message-send --host codex|claude|agy --target UUID --key KEY --body-file PATH [--reply-to MESSAGE | --notice]
+session-bridge messages-read --host codex|claude|agy [--message MESSAGE | --notification-token TOKEN | --unread-only] [--limit N] [--cursor CURSOR]
+session-bridge disconnect --host codex|claude|agy --target UUID
 
-Codex commands use the current shell's CODEX_THREAD_ID. Claude commands require a fresh
---session-id supplied by the current skill/hook, never the MCP startup environment.
+Codex commands use the current shell's CODEX_THREAD_ID. AGY commands use the current
+shell's ANTIGRAVITY_CONVERSATION_ID. Claude commands require a fresh --session-id
+supplied by the current skill/hook, never the MCP startup environment.
 MCP has six tools by default. --legacy-tools opts into the 0.1 catalog for migration.
 The following legacy/operator commands remain available:
 session-bridge attach --host codex --session-id UUID [--label TEXT]
@@ -36,8 +38,8 @@ session-bridge status --self PEER [--message MESSAGE]
 session-bridge cancel --self PEER --message MESSAGE
 session-bridge disconnect --self PEER --pairing PAIRING
 session-bridge stop --self PEER
-session-bridge mcp --host codex|claude
-session-bridge monitor [--session-id UUID] [--label TEXT]
+session-bridge mcp --host codex|claude|agy
+session-bridge monitor [--host claude|agy] [--session-id UUID] [--label TEXT] [--once] [--timeout-seconds N]
 
 Options: --home PATH (or SESSION_BRIDGE_HOME), --codex-command PATH.
 For send/reply, --body-file PATH safely reads UTF-8 instead of --body.
@@ -49,13 +51,14 @@ No command starts, resumes, or duplicates a model session.
 async function main() {
   const options: ParseArgsOptionsConfig = Object.fromEntries([
     'home', 'host', 'session-id', 'label', 'self', 'peer', 'message', 'claim', 'pairing',
-    'body', 'body-file', 'key', 'kind', 'ttl-seconds', 'codex-command',
+    'body', 'body-file', 'key', 'kind', 'ttl-seconds', 'timeout-seconds', 'codex-command',
     'target', 'text', 'reply-to', 'limit', 'cursor', 'notification-token',
   ].map(name => [name, { type: 'string' }]));
   options.help = { type: 'boolean' };
   options['legacy-tools'] = {type: 'boolean'};
   options.notice = {type: 'boolean'};
   options['unread-only'] = {type: 'boolean'};
+  options.once = {type: 'boolean'};
   const { values, positionals } = parseArgs({
     allowPositionals: true,
     strict: true,
@@ -73,11 +76,7 @@ async function main() {
     if (!value) throw new Error(`Missing --${name}.`);
     return value;
   };
-  const host = (): Host => {
-    const value = required('host');
-    if (value !== 'codex' && value !== 'claude') throw new Error('--host must be codex or claude.');
-    return value;
-  };
+  const host = (): Host => parseHost(required('host'));
   const body = () => {
     const text = option('body');
     const file = option('body-file');
@@ -94,7 +93,7 @@ async function main() {
       input += String(chunk);
       if (Buffer.byteLength(input) > 262144) throw new Error('Hook input exceeds 256 KiB.');
     }
-    const output = claudeContextHook(JSON.parse(input));
+    const output = contextHook(JSON.parse(input));
     if (output) process.stdout.write(`${JSON.stringify(output)}\n`);
     return;
   }
@@ -104,6 +103,19 @@ async function main() {
 
   if (command === 'doctor') { print(await doctor(home, codexCommand)); return; }
   if (command === 'monitor') {
+    const rawMonitorHost = option('host') ?? 'claude';
+    if (!isInboxHost(rawMonitorHost)) throw new Error('Monitor --host must be claude or agy.');
+    const rawTimeout = option('timeout-seconds');
+    let timeoutMs: number | undefined;
+    if (rawTimeout !== undefined) {
+      const timeoutSeconds = Number(rawTimeout);
+      if (!/^\d+$/.test(rawTimeout) || !Number.isInteger(timeoutSeconds) || timeoutSeconds < 1 || timeoutSeconds > 86_400) {
+        throw new Error('--timeout-seconds must be an integer between 1 and 86400.');
+      }
+      timeoutMs = timeoutSeconds * 1_000;
+    }
+    const envVar = HOST_SPECS[rawMonitorHost].envVar;
+    const monitorSessionId = option('session-id') ?? (envVar ? process.env[envVar] || undefined : undefined);
     let monitor: Awaited<ReturnType<typeof startMonitor>> | undefined;
     let outputError: Error | undefined;
     process.stdout.on('error', error => {
@@ -115,7 +127,11 @@ async function main() {
     });
     const stop = () => void monitor?.close().catch(() => { process.exitCode = 1; });
     try {
-      monitor = await startMonitor(home, option('label') ?? '', output, option('session-id'));
+      monitor = await startMonitor(home, option('label') ?? '', output, monitorSessionId, {
+        host: rawMonitorHost,
+        once: Boolean(values.once),
+        timeoutMs,
+      });
       process.once('SIGINT', stop);
       process.once('SIGTERM', stop);
       await monitor.done;
@@ -150,7 +166,8 @@ async function main() {
   try {
     if (['connect', 'sessions', 'status-update', 'message-send', 'messages-read'].includes(command) || (command === 'disconnect' && option('target'))) {
       const provider = host();
-      const nativeId = provider === 'codex' ? process.env.CODEX_THREAD_ID ?? option('session-id') : option('session-id');
+      const envVar = HOST_SPECS[provider].envVar;
+      const nativeId = envVar ? process.env[envVar] ?? option('session-id') : option('session-id');
       const sessions = new Sessions(store, provider, nativeId, codexCommand);
       switch (command) {
         case 'connect': print(await sessions.connect(required('target'))); break;
@@ -171,7 +188,12 @@ async function main() {
     }
     if (command === 'peers') { print(store.peers()); return; }
     if (command === 'attach') {
-      if (host() !== 'codex') throw new Error('Claude attaches through the private ticket from its monitor, using bridge_attach in MCP.');
+      const provider = host();
+      if (provider !== 'codex') {
+        throw new Error(provider === 'claude'
+          ? 'Claude attaches through the private ticket from its monitor, using bridge_attach in MCP.'
+          : 'AGY uses the six-method session interface (connect/message-send/messages-read), not legacy attach.');
+      }
       const bridge = new Bridge(store, 'codex', codexCommand);
       print(bridge.attach({ sessionId: required('session-id'), label: option('label') }));
       return;

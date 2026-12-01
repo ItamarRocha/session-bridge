@@ -16,8 +16,11 @@ async function inspect(command: string, args: string[], env: NodeJS.ProcessEnv) 
 
 export async function doctor(home: string, codexCommand = 'codex', env: NodeJS.ProcessEnv = process.env) {
   const destination = codexEnvironment(env);
-  const [codex, queue, claude] = await Promise.all([
-    inspect(codexCommand, ['--version'], destination.env), inspect(codexCommand, ['queue', '--help'], destination.env), inspect('claude', ['--version'], env),
+  const [codex, queue, claude, agy] = await Promise.all([
+    inspect(codexCommand, ['--version'], destination.env),
+    inspect(codexCommand, ['queue', '--help'], destination.env),
+    inspect('claude', ['--version'], env),
+    inspect('agy', ['--version'], env),
   ]);
   return {
     node: { version: process.version, supported: Number(process.versions.node.split('.')[0]) >= 24 },
@@ -25,6 +28,7 @@ export async function doctor(home: string, codexCommand = 'codex', env: NodeJS.P
     stateHome: home,
     codex: { ...codex, queueAvailable: queue.available && /--thread/.test(queue.output) && /--message/.test(queue.output), routing: destination.routing },
     claude,
+    agy: { ...agy, conversationIdPresent: Boolean(env.ANTIGRAVITY_CONVERSATION_ID) },
     monitorEnvironmentBlocked: ['DISABLE_TELEMETRY', 'CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC'].filter(key => Boolean(env[key])),
     limitations: [
       'Claude plugin monitors are experimental and require a supported interactive CLI host. Version alone does not prove availability.',

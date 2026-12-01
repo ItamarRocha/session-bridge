@@ -1,6 +1,6 @@
 ---
 name: session-bridge
-description: Connect an existing Codex or Claude Code session to a user-selected peer, send a bounded request, or handle a Session Bridge message notification.
+description: Connect an existing Codex, Claude Code, or Antigravity (AGY) session to a user-selected peer, send a bounded request, or handle a Session Bridge message notification.
 ---
 
 # Session Bridge
@@ -56,5 +56,22 @@ node /absolute/path/session-bridge/dist/cli.js disconnect --host codex --target 
 `DELIVERED_TOKEN` comes only from the delivered native notice; status does not expose it. Token reads cannot combine `--message` or `--cursor`. Use `--unread-only` for proactive inspection and history/`--message` for unfinished read requests.
 
 For CLI sends and replies, use the client's normal permission flow when native Codex queue access lies outside the tool sandbox. An unknown result still requires inspection, not a resend. For meaningful information needing no result, add `--notice`; it still notifies the recipient. Routine progress belongs in `status-update`. Write longer or peer-derived text to a file rather than interpolating it into shell commands. The CLI runs with local OS-user authority; it is not a cryptographic identity check.
+
+## Antigravity (AGY) CLI workflow
+
+Run `dist/cli.js` from the conversation shell. Identity comes from `ANTIGRAVITY_CONVERSATION_ID`, and `connect --host agy` registers and attaches the session without requiring a pre-running persistent monitor. Once registered, peers can address it as `agy:UUID` or bare `UUID`.
+
+```bash
+node /absolute/path/session-bridge/dist/cli.js connect --host agy --target PEER_NATIVE_ID
+node /absolute/path/session-bridge/dist/cli.js sessions --host agy
+node /absolute/path/session-bridge/dist/cli.js message-send --host agy --target PEER_NATIVE_ID --body-file REQUEST_FILE --key REQUEST_KEY
+node /absolute/path/session-bridge/dist/cli.js monitor --host agy --once --timeout-seconds 300
+node /absolute/path/session-bridge/dist/cli.js messages-read --host agy --notification-token DELIVERED_TOKEN
+node /absolute/path/session-bridge/dist/cli.js messages-read --host agy --unread-only
+node /absolute/path/session-bridge/dist/cli.js message-send --host agy --target SENDER_NATIVE_ID --reply-to MESSAGE_ID --body-file RESULT_FILE --key RESULT_KEY
+node /absolute/path/session-bridge/dist/cli.js disconnect --host agy --target PEER_NATIVE_ID
+```
+
+Launch `monitor --host agy --once [--timeout-seconds N]` as a background command when waiting for a reply. It waits for the next pending inbox notification, writes one wakeup line with `--notification-token`, releases its receiver lease, and exits `0` so Antigravity wakes the conversation on background-task completion. Then consume `DELIVERED_TOKEN` with `messages-read --host agy --notification-token DELIVERED_TOKEN`. If a prior notification is already submitted or unknown, `--once` exits with a diagnostic telling you to inspect unread messages via `messages-read --host agy --unread-only` instead of leaking or re-emitting the token.
 
 For missing tools, monitor startup, old installations or operator recovery, read the project's `docs/support.md`. Use the supported client path and report any unavailable capability.
